@@ -25,6 +25,11 @@ class SyncEngine {
   /// null/未知 = 先试一次；'1' = 支持；'0' = 老服务端，永久走 push+pull
   static const _combinedKey = 'combined_sync';
 
+  /// 自动同步的最小间隔：本地无脏数据时，短时间内重复触发直接跳过。
+  /// 这是省 Worker 请求最有效的一层（启动/回前台/卡片点击都会触发同步）。
+  static const _minAutoGap = Duration(minutes: 3);
+  DateTime? _lastAutoAt;
+
   ApiClient? _cachedApi;
   String? _cachedSig;
 
@@ -36,7 +41,9 @@ class SyncEngine {
     // 常驻连接复用：配置未变时跨同步复用 TLS 连接（省去每次 1-3 秒的握手）。
     // light 模式（启动自动同步）：更短超时 + 更少重试，按次传参。
     final timeout = Duration(seconds: light ? 10 : 15);
-    final retries = light ? 1 : 3;
+    // 自动同步失败不重试：网络差时一次失败重试会打满所有备用端点，
+    // 请求数成倍放大；手动同步仍保留重试。
+    final retries = light ? 0 : 3;
     final sig =
         '${config.baseUrl}|${config.fallbackUrls.join(',')}|${config.directIp ?? ''}|${config.token}';
     final ApiClient api;
@@ -51,7 +58,20 @@ class SyncEngine {
       api = _cachedApi!;
     }
     try {
+      // 自动同步节流：本地脏数据优先（立刻同步），否则距上次成功
+      // 自动同步不足 3 分钟就跳过 —— 启动/回前台/卡片点击会频繁触发，
+      // 这里统一拦一道，是减少 Worker 请求最有效的一层。
+      final dirtyNow = await _hasDirty();
+      if (light && !dirtyNow) {
+        final last = _lastAutoAt;
+        if (last != null && DateTime.now().difference(last) < _minAutoGap) {
+          return;
+        }
+      }
       await _syncOnce(api, timeout: timeout, retries: retries);
+      // 成功后才把"上次成功自动同步时间"推进；失败时不推进，
+      // 这样下次启动/回前台仍能立刻重试
+      if (light) _lastAutoAt = DateTime.now();
       // 记住成功的端点，下次优先尝试（CF 国内可达性按时段波动）
       final good = api.lastGoodEndpoint;
       if (good != null && good != await _settings.get(_lastGoodEndpointKey)) {
@@ -168,6 +188,21 @@ class SyncEngine {
     }
     await _settings.set(_cursorKey, '$next');
     return true;
+  }
+
+  Future<bool> _hasDirty() async {
+    final t = await (_db.select(_db.tasks)
+          ..where((x) => x.dirty.equals(true)))
+        .get();
+    if (t.isNotEmpty) return true;
+    final l = await (_db.select(_db.taskLists)
+          ..where((x) => x.dirty.equals(true)))
+        .get();
+    if (l.isNotEmpty) return true;
+    final g = await (_db.select(_db.taskLogs)
+          ..where((x) => x.dirty.equals(true)))
+        .get();
+    return g.isNotEmpty;
   }
 
   // ---------- push ----------

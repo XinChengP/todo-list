@@ -64,7 +64,13 @@ class _HomePageState extends ConsumerState<HomePage>
     // 启动自动同步一次（未配置则静默跳过）
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      ref.read(syncControllerProvider.notifier).run(auto: true);
+      // 启动同步：5 分钟内已有同步就跳过，避免频繁热重启堆积请求
+      final now = DateTime.now();
+      final last = _lastResumeSync;
+      if (last == null || now.difference(last) > const Duration(minutes: 5)) {
+        _lastResumeSync = now;
+        ref.read(syncControllerProvider.notifier).run(auto: true);
+      }
       // 桌面卡片勾选的周期任务只写了 completed_at，这里补推进到下一次
       _reconcileRecurring();
       // 读取手动排序开关（本地设置）
@@ -153,7 +159,8 @@ class _HomePageState extends ConsumerState<HomePage>
             .read(taskRepoProvider)
             .setCompleted(t, done: t.completedAt == null);
         ref.invalidate(allTasksProvider);
-        await ref.read(syncControllerProvider.notifier).run(auto: true);
+        // 不在这里立刻请求：写库产生的 dirty 会由下一次自动同步合并上传，
+        // 避免频繁点卡片时一次点一个请求（Cloudflare 请求数放大）
       } catch (_) {}
     }();
   }
@@ -233,10 +240,10 @@ class _HomePageState extends ConsumerState<HomePage>
     ref.invalidate(allTasksProvider);
     // 桌面卡片勾选的周期任务只写了 completed_at，回前台时补推进
     _reconcileRecurring();
-    // 顺带补一次同步（60 秒内只触发一次，避免频繁切 App 造成无谓请求）
+    // 顺带补一次同步（5 分钟内只触发一次，避免频繁切 App 造成无谓请求）
     final now = DateTime.now();
     final last = _lastResumeSync;
-    if (last == null || now.difference(last) > const Duration(seconds: 60)) {
+    if (last == null || now.difference(last) > const Duration(minutes: 5)) {
       _lastResumeSync = now;
       ref.read(syncControllerProvider.notifier).run(auto: true);
     }
